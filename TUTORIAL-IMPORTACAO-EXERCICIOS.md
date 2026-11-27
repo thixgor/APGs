@@ -65,7 +65,7 @@ Comentário: <explicação da resposta>
    - Imagens enviadas por upload **não** são representadas neste texto (só URLs).
 7. **Formatação de texto (opcional):** o app aceita marcações inline no enunciado,
    alternativas, gabarito e comentário:
-   - `[b]negrito[/b]`, `[i]itálico[/i]`, `[u]sublinhado[/u]`, `[s]tachado[/s]`
+   - `[b]negrito[/b]` (ou `**negrito**`), `[i]itálico[/i]`, `[u]sublinhado[/u]`, `[s]tachado[/s]`
    - `[c=#1B4332]cor do texto[/c]`, `[h=#FFF3A0]marca-texto[/h]`
    Use com moderação; texto comum funciona perfeitamente.
 8. **Nada de JSON / tabelas / cabeçalhos extras.** O título `# Lista de Exercícios`

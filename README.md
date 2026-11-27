@@ -93,7 +93,7 @@ heurística: se alguma célula sair errada, basta separar manualmente com `|`.
 escreva as marcações direto:
 
 ```
-[b]negrito[/b]   [i]itálico[/i]   [u]sublinhado[/u]
+[b]negrito[/b] (ou **negrito**)   [i]itálico[/i]   [u]sublinhado[/u]
 [c=#b00020]texto colorido[/c]     [h=#FFF3A0]marca-texto[/h]
 ```
 

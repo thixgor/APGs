@@ -13,6 +13,8 @@
 // otherwise an array of styled runs. Runs only set `font` for fallback spans
 // (or an explicit family), so normal text inherits the node's font.
 
+import { mdBoldToTags } from "../utils/markdownBold";
+
 const FALLBACK_FONT = "DejaVuSerif";
 const EMOJI_FONT = "NotoEmoji";
 
@@ -141,7 +143,7 @@ function currentFont(s: Style): string | undefined {
  * inline tags and glyph fallback.
  */
 export function rich(input: string): string | Run[] {
-  const text = (input ?? "").replace(/[ \t]{2,}/g, " ");
+  const text = mdBoldToTags(input ?? "").replace(/[ \t]{2,}/g, " ");
   if (!text) return "";
 
   // Fast path: no tags and no fallback/emoji characters -> plain string.

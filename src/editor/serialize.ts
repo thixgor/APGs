@@ -11,6 +11,7 @@
 
 import type { ContentBlock } from "../state/types";
 import { parseContent } from "../parser/contentParser";
+import { mdBoldToTags } from "../utils/markdownBold";
 
 // Families we can actually embed in the PDF; anything else degrades to default.
 const FONT_CSS: Record<string, string> = {
@@ -72,7 +73,7 @@ function oneLine(s: string): string {
 /** Convert inline tag text to safe HTML for the editor surface. */
 function inlineToHtml(text: string): string {
   // Hard line breaks within a paragraph round-trip as <br>.
-  let h = esc(text).replace(/\r?\n/g, "<br>");
+  let h = esc(mdBoldToTags(text)).replace(/\r?\n/g, "<br>");
   h = h
     .replace(/\[b\]/g, "<b>").replace(/\[\/b\]/g, "</b>")
     .replace(/\[i\]/g, "<i>").replace(/\[\/i\]/g, "</i>")

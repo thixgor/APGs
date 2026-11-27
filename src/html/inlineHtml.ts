@@ -12,6 +12,8 @@
 // richText.ts (which classifies glyphs per font for embedding), the browser
 // already has full Unicode coverage, so no glyph-fallback pass is needed here.
 
+import { mdBoldToTags } from "../utils/markdownBold";
+
 // Same token set as richText.ts TAG_RE.
 const TAG_RE =
   /(\[\/?[bius]\]|\[c=#[0-9a-fA-F]{3,8}\]|\[\/c\]|\[h=#[0-9a-fA-F]{3,8}\]|\[\/h\]|\[sz=\d{1,2}(?:\.\d)?\]|\[\/sz\]|\[f=[A-Za-z]+\]|\[\/f\])/g;
@@ -85,7 +87,7 @@ export function inlineToHtml(raw: string): string {
     font: [],
   };
 
-  const parts = raw.split(TAG_RE);
+  const parts = mdBoldToTags(raw).split(TAG_RE);
   let html = "";
   for (const part of parts) {
     if (!part) continue;
