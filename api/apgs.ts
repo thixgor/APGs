@@ -8,6 +8,7 @@ import { getDb } from "./_lib/mongo.js";
 import { checkAuth } from "./_lib/auth.js";
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  res.setHeader("Cache-Control", "no-store");
   if (!checkAuth(req, res)) return;
   try {
     const col = (await getDb()).collection<any>("apgs");
@@ -32,7 +33,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             );
           })
       );
-      res.status(200).json({ ok: true });
+      // The stamp lets the client skip re-downloading its own save on the next poll.
+      res.status(200).json({ ok: true, updatedAt: now });
       return;
     }
 

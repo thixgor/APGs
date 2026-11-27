@@ -5,16 +5,9 @@
 import React, { useEffect, useState } from "react";
 import { useApp } from "../state/store";
 import { useToast } from "./Toast";
-import {
-  generateConsolidated,
-  generateByPeriodo,
-  generateObjectives,
-  generateObjectivesByPeriodo,
-  openPdf,
-  LayoutMode,
-} from "../pdf/generatePdf";
-import { downloadHtmlBook, downloadHtmlByPeriodo } from "../html/generateHtml";
-import { downloadPrintableZip, PrintGranularity } from "../html/printHtml";
+import type { LayoutMode } from "../pdf/generatePdf";
+import type { PrintGranularity } from "../html/printHtml";
+import { loadHtml, loadPdf, loadPrint, prefetchExporters } from "../utils/lazyExport";
 import { ExportMode, MODE_LABEL } from "../utils/optimize";
 
 const MODE_KEY = "domineaqui.export.mode";
@@ -125,6 +118,10 @@ export function ExportPanel() {
   const extras = { generalExercises: generalEx };
   const objExtras = { includeTemas };
 
+  // Warm the (lazily loaded) export engines in the background once the panel
+  // is on screen, so the first click doesn't wait for the download.
+  useEffect(() => prefetchExporters(), []);
+
   const [busy, setBusy] = useState<string>("");
   const periodos = [...new Set(apgs.map((a) => a.periodo))].sort((x, y) => x - y);
   const disabled = apgs.length === 0 || !!busy;
@@ -206,7 +203,7 @@ export function ExportPanel() {
             className="btn btn-primary btn-block"
             disabled={disabled}
             onClick={() =>
-              run("Gerando…", () => generateConsolidated(apgs, theme, mode, layout, extras), "PDF consolidado gerado.")
+              run("Gerando…", async () => (await loadPdf()).generateConsolidated(apgs, theme, mode, layout, extras), "PDF consolidado gerado.")
             }
           >
             {busy ? `⏳ ${busy}` : "⬇ Baixar PDF consolidado"}
@@ -215,7 +212,7 @@ export function ExportPanel() {
             className="btn btn-ghost btn-block"
             disabled={disabled}
             onClick={() =>
-              run("Gerando…", () => openPdf(apgs, theme, mode, layout, extras), "Abrindo PDF em nova aba…")
+              run("Gerando…", async () => (await loadPdf()).openPdf(apgs, theme, mode, layout, extras), "Abrindo PDF em nova aba…")
             }
           >
             ↗ Abrir em nova aba
@@ -236,7 +233,7 @@ export function ExportPanel() {
                   onClick={() =>
                     run(
                       "Gerando…",
-                      () => generateByPeriodo(apgs, p, theme, mode, layout, extras),
+                      async () => (await loadPdf()).generateByPeriodo(apgs, p, theme, mode, layout, extras),
                       `PDF do período ${p} gerado.`
                     )
                   }
@@ -278,7 +275,7 @@ export function ExportPanel() {
             onClick={() =>
               run(
                 "Gerando…",
-                () => generateObjectives(apgs, theme, mode, layout, objExtras),
+                async () => (await loadPdf()).generateObjectives(apgs, theme, mode, layout, objExtras),
                 "Resumo de objetivos gerado."
               )
             }
@@ -301,7 +298,7 @@ export function ExportPanel() {
                   onClick={() =>
                     run(
                       "Gerando…",
-                      () => generateObjectivesByPeriodo(apgs, p, theme, mode, layout, objExtras),
+                      async () => (await loadPdf()).generateObjectivesByPeriodo(apgs, p, theme, mode, layout, objExtras),
                       `Resumo do período ${p} gerado.`
                     )
                   }
@@ -331,7 +328,7 @@ export function ExportPanel() {
             className="btn btn-primary btn-block"
             disabled={disabled}
             onClick={() =>
-              run("Gerando…", () => downloadHtmlBook(apgs, theme, mode), "Caderno interativo (HTML) gerado.")
+              run("Gerando…", async () => (await loadHtml()).downloadHtmlBook(apgs, theme, mode), "Caderno interativo (HTML) gerado.")
             }
           >
             {busy ? `⏳ ${busy}` : "⬇ Baixar caderno (HTML)"}
@@ -340,7 +337,7 @@ export function ExportPanel() {
             className="btn btn-ghost btn-block"
             disabled={disabled}
             onClick={() =>
-              run("Gerando…", () => downloadHtmlBook(apgs, theme, mode, {}, "open"), "Abrindo material em nova aba…")
+              run("Gerando…", async () => (await loadHtml()).downloadHtmlBook(apgs, theme, mode, {}, "open"), "Abrindo material em nova aba…")
             }
           >
             ↗ Abrir em nova aba
@@ -361,7 +358,7 @@ export function ExportPanel() {
                   onClick={() =>
                     run(
                       "Gerando…",
-                      () => downloadHtmlByPeriodo(apgs, p, theme, mode),
+                      async () => (await loadHtml()).downloadHtmlByPeriodo(apgs, p, theme, mode),
                       `Material do período ${p} gerado.`
                     )
                   }
@@ -412,7 +409,7 @@ export function ExportPanel() {
             onClick={() =>
               run(
                 "Gerando…",
-                () => downloadPrintableZip(apgs, theme, mode, { granularity, generalExercises: generalEx }),
+                async () => (await loadPrint()).downloadPrintableZip(apgs, theme, mode, { granularity, generalExercises: generalEx }),
                 "ZIP com os HTMLs imprimíveis gerado."
               )
             }
@@ -435,8 +432,8 @@ export function ExportPanel() {
                   onClick={() =>
                     run(
                       "Gerando…",
-                      () =>
-                        downloadPrintableZip(apgs, theme, mode, {
+                      async () =>
+                        (await loadPrint()).downloadPrintableZip(apgs, theme, mode, {
                           periodo: p,
                           granularity,
                           generalExercises: generalEx,

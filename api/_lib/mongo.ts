@@ -21,7 +21,18 @@ function clientPromise(): Promise<MongoClient> {
     // until the platform kills the invocation — e.g. when Atlas's Network
     // Access list doesn't allow Vercel's IPs, the TCP handshake never
     // completes. A short timeout turns that into a normal JSON error.
-    const p = new MongoClient(uri, { serverSelectionTimeoutMS: 8000 }).connect();
+    const p = new MongoClient(uri, { serverSelectionTimeoutMS: 8000 })
+      .connect()
+      .then((client) => {
+        // Index for the incremental sync (`updatedAt >= since`). Idempotent and
+        // fire-and-forget: it never delays the request that opened the pool.
+        client
+          .db(dbName)
+          .collection("apgs")
+          .createIndex({ updatedAt: 1 })
+          .catch(() => {});
+        return client;
+      });
     g._mongoClientPromise = p.catch((err) => {
       // Don't cache a failed connection attempt — let the next request retry.
       g._mongoClientPromise = undefined;

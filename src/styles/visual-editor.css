@@ -1,6 +1,7 @@
 /* Fullscreen Word/Notion-style visual editor.
-   Loads Tinos + Montserrat so the on-screen page mirrors the PDF. */
-@import url("https://fonts.googleapis.com/css2?family=Montserrat:ital,wght@0,400;0,600;0,700;1,400&family=Tinos:ital,wght@0,400;0,700;1,400&display=swap");
+   Tinos + Montserrat (so the on-screen page mirrors the PDF) are loaded by a
+   <link> in index.html — a CSS @import here would chain a render-blocking
+   request behind the app stylesheet. */
 
 .ve-overlay {
   position: fixed;

@@ -10,6 +10,11 @@
 //   - A poll every few seconds pulls the peer's changes. APGs with an unsaved
 //     local edit ("dirty") are never overwritten by the poll — so your typing is
 //     safe until it's saved, then the server copy takes over.
+//   - The poll is INCREMENTAL: it asks only for APGs changed since the last
+//     fetch (plus the list of ids, to see deletions), and pauses while the tab
+//     is hidden. A local IndexedDB cache of the server copy (./cache) makes a
+//     returning visit download only the delta — it is never used as the data
+//     source on its own, only as the base the server delta is applied to.
 
 import React, {
   createContext,
@@ -25,6 +30,7 @@ import {
   AuthError,
   RemoteState,
   deleteApgRemote,
+  fetchChanges,
   fetchState,
   getPassword,
   saveApg,
@@ -32,11 +38,20 @@ import {
   setPassword,
 } from "./api";
 import { LoginGate } from "../components/LoginGate";
+import { readCache, writeCache } from "./cache";
 
 // How often to pull the peer's changes from the server.
 const POLL_MS = 7000;
 // Debounce before pushing a changed APG / theme to the server.
 const SAVE_DEBOUNCE_MS = 800;
+// Overlap between incremental fetches, so a write committed just after the
+// previous query (or a small clock skew between server instances) is not missed.
+const SYNC_MARGIN_MS = 15000;
+
+/** True when `apg` serializes to exactly `json`. */
+function lastSavedMatches(apg: APG, json: string): boolean {
+  return JSON.stringify(apg) === json;
+}
 
 interface AppState {
   apgs: APG[];
@@ -263,11 +278,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Sync bookkeeping.
   const lastSaved = useRef<Map<string, string>>(new Map()); // id → last server JSON
+  const stamps = useRef<Map<string, number>>(new Map()); // id → server updatedAt of lastSaved
   const lastTheme = useRef<string>("");
   const dirty = useRef<Set<string>>(new Set()); // ids with an unsaved local edit
   const themeDirty = useRef(false);
   const saveTimers = useRef<Map<string, number>>(new Map());
   const themeTimer = useRef<number>();
+  // Incremental-sync cursor: server clock of the last successful fetch.
+  const cursor = useRef<number | null>(null);
+  // A poll found an id it can't resolve incrementally → do one full fetch.
+  const needFull = useRef(false);
+  // Deleted locally, server not confirmed yet (never resurrected by a poll).
+  const pendingDeletes = useRef<Set<string>>(new Set());
+  const deleting = useRef<Set<string>>(new Set());
+  // Peer changes we ignored because of a local edit → our cached copy of these
+  // is not trustworthy until our own save lands.
+  const staleIds = useRef<Set<string>>(new Set());
+  // Last APG object checked for changes (the reducer keeps the identity of
+  // untouched APGs, so we skip re-serializing them — with images inline that's
+  // megabytes of JSON per keystroke otherwise).
+  const checked = useRef<Map<string, APG>>(new Map());
+  const polling = useRef(false);
+  const saving = useRef<Set<string>>(new Set()); // ids with a save in flight
+  const cacheTimer = useRef<number>();
+  // APGs whose server copy changed / disappeared since the last cache write.
+  const cacheChanged = useRef<Set<string>>(new Set());
+  const cacheRemoved = useRef<Set<string>>(new Set());
   // Only persist after a SUCCESSFUL initial load — otherwise an empty in-memory
   // state could overwrite the real acervo on the server.
   const canPersist = useRef(false);
@@ -277,26 +313,138 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setPassword(null);
     canPersist.current = false;
     lastSaved.current.clear();
+    stamps.current.clear();
     dirty.current.clear();
+    checked.current.clear();
+    cursor.current = null;
     setPhase("gate");
   }, []);
+
+  // --- Local cache of the server copy (debounced) ---------------------------
+  const persistCache = useCallback(() => {
+    window.clearTimeout(cacheTimer.current);
+    cacheTimer.current = window.setTimeout(() => {
+      if (cursor.current === null || !canPersist.current) return;
+      const st: Record<string, number> = {};
+      const changed: Record<string, string> = {};
+      const removed = new Set(cacheRemoved.current);
+      for (const [id, json] of lastSaved.current) {
+        const s = stamps.current.get(id);
+        // Unknown server version, a peer edit we ignored, or a delete in flight
+        // → leave it out; on the next boot a full fetch settles it.
+        if (s === undefined || staleIds.current.has(id) || pendingDeletes.current.has(id)) {
+          removed.add(id);
+          continue;
+        }
+        st[id] = s;
+        if (cacheChanged.current.has(id)) changed[id] = json;
+      }
+      for (const id of Object.keys(st)) removed.delete(id);
+      cacheChanged.current.clear();
+      cacheRemoved.current.clear();
+      writeCache(
+        {
+          v: 2,
+          serverTime: cursor.current,
+          order: latestApgs.current.map((a) => a.id),
+          stamps: st,
+        },
+        changed,
+        Array.from(removed)
+      );
+    }, 1500);
+  }, []);
+
+  /** Stamps the client already holds that the server may skip re-sending. */
+  const knownSince = (since: number, map: Map<string, number>) => {
+    const out = new Map<string, number>();
+    for (const [id, s] of map) if (s >= since) out.set(id, s);
+    return out;
+  };
 
   // --- Initial load ---------------------------------------------------------
   const boot = useCallback(async () => {
     setBootErr(null);
     try {
-      const remote = await fetchState();
-      const apgs = remote.apgs.map(loadedApg);
-      const theme = { ...DEFAULT_THEME, ...(remote.theme ?? {}) };
+      let list: any[] | null = null;
+      let remoteTheme: RemoteState["theme"] = null;
+      let serverTime: number | null = null;
+      let st = new Map<string, number>();
+      // ids whose copy did not come from the cache (must be (re)written to it).
+      let fresh = new Set<string>();
+
+      // Returning visitor: fetch only what changed since the cached snapshot.
+      const cache = await readCache();
+      if (cache) {
+        try {
+          const since = cache.serverTime - SYNC_MARGIN_MS;
+          const remote = await fetchChanges(
+            since,
+            knownSince(since, new Map(Object.entries(cache.stamps)))
+          );
+          if (remote.ids && typeof remote.serverTime === "number") {
+            const ids = new Set(remote.ids);
+            const changed = new Map(remote.apgs.map((a) => [a.id, a]));
+            const order = [
+              ...cache.order.filter((id) => ids.has(id)),
+              ...remote.ids.filter((id) => !cache.order.includes(id)),
+            ];
+            const out: any[] = [];
+            let complete = true;
+            for (const id of order) {
+              const c = changed.get(id);
+              if (c) {
+                out.push(c);
+                fresh.add(id);
+                const s = remote.stamps?.[id];
+                if (s !== undefined) st.set(id, s);
+              } else if (cache.docs[id] !== undefined) {
+                out.push(JSON.parse(cache.docs[id]));
+                st.set(id, cache.stamps[id]);
+              } else {
+                complete = false;
+                break;
+              }
+            }
+            if (!complete) fresh = new Set();
+            if (complete) {
+              list = out;
+              remoteTheme = remote.theme;
+              serverTime = remote.serverTime;
+            }
+          }
+        } catch (e) {
+          if (e instanceof AuthError) throw e;
+          /* any other problem → fall back to the full download below */
+        }
+      }
+
+      if (!list) {
+        const remote = await fetchState();
+        list = remote.apgs;
+        fresh = new Set(list.map((a: any) => a.id));
+        remoteTheme = remote.theme;
+        serverTime = typeof remote.serverTime === "number" ? remote.serverTime : null;
+        st = new Map(Object.entries(remote.stamps ?? {}));
+      }
+
+      const apgs = list.map(loadedApg);
+      const theme = { ...DEFAULT_THEME, ...(remoteTheme ?? {}) };
       lastSaved.current = new Map(apgs.map((a) => [a.id, JSON.stringify(a)]));
+      stamps.current = st;
       lastTheme.current = JSON.stringify(theme);
+      cursor.current = serverTime;
+      needFull.current = false;
       dirty.current.clear();
+      staleIds.current.clear();
+      cacheChanged.current = fresh;
       themeDirty.current = false;
       dispatch({ type: "LOAD", state: { apgs, theme, selectedId: apgs[0]?.id ?? null } });
       canPersist.current = true;
       setOnline(true);
       setSyncError(null);
       setPhase("ready");
+      persistCache();
     } catch (e) {
       if (e instanceof AuthError) {
         toGate();
@@ -304,7 +452,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       setBootErr((e as Error).message || "Falha de conexão.");
     }
-  }, [toGate]);
+  }, [toGate, persistCache]);
 
   useEffect(() => {
     if (phase === "loading") boot();
@@ -323,16 +471,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         const json = JSON.stringify(apg);
+        saving.current.add(id);
         saveApg(apg).then(
-          () => {
+          (stamp) => {
+            saving.current.delete(id);
             lastSaved.current.set(id, json);
+            cacheChanged.current.add(id);
+            if (stamp !== undefined) stamps.current.set(id, stamp);
+            else stamps.current.delete(id);
+            staleIds.current.delete(id);
             // Clear dirty only if nothing changed again while saving.
             const now = latestApgs.current.find((a) => a.id === id);
-            if (now && JSON.stringify(now) === json) dirty.current.delete(id);
+            if (now && (now === apg || JSON.stringify(now) === json)) dirty.current.delete(id);
             setOnline(true);
             setSyncError(null);
+            persistCache();
           },
           (e) => {
+            saving.current.delete(id);
             if (e instanceof AuthError) toGate();
             else {
               setOnline(false);
@@ -343,7 +499,33 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }, SAVE_DEBOUNCE_MS);
       timers.set(id, t);
     },
-    [toGate]
+    [toGate, persistCache]
+  );
+
+  // Delete on the server; on failure the id stays pending and the poll retries.
+  const pushDelete = useCallback(
+    (id: string) => {
+      if (deleting.current.has(id)) return;
+      deleting.current.add(id);
+      deleteApgRemote(id).then(
+        () => {
+          deleting.current.delete(id);
+          pendingDeletes.current.delete(id);
+          setOnline(true);
+          setSyncError(null);
+          persistCache();
+        },
+        (e) => {
+          deleting.current.delete(id);
+          if (e instanceof AuthError) toGate();
+          else {
+            setOnline(false);
+            setSyncError((e as Error).message);
+          }
+        }
+      );
+    },
+    [toGate, persistCache]
   );
 
   // Detect per-APG changes and deletions, and push them.
@@ -356,35 +538,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     for (const id of Array.from(lastSaved.current.keys())) {
       if (!curIds.has(id)) {
         lastSaved.current.delete(id);
+        stamps.current.delete(id);
         dirty.current.delete(id);
+        checked.current.delete(id);
+        cacheRemoved.current.add(id);
         if (saveTimers.current.has(id)) {
           window.clearTimeout(saveTimers.current.get(id)!);
           saveTimers.current.delete(id);
         }
-        deleteApgRemote(id).then(
-          () => {
-            setOnline(true);
-            setSyncError(null);
-          },
-          (e) => {
-            if (e instanceof AuthError) toGate();
-            else {
-              setOnline(false);
-              setSyncError((e as Error).message);
-            }
-          }
-        );
+        pendingDeletes.current.add(id);
+        pushDelete(id);
       }
+    }
+    for (const id of Array.from(checked.current.keys())) {
+      if (!curIds.has(id)) checked.current.delete(id);
     }
 
     // Upserts: new or changed since last server sync.
     for (const a of current) {
+      if (checked.current.get(a.id) === a) continue; // same object → unchanged
+      checked.current.set(a.id, a);
       if (lastSaved.current.get(a.id) !== JSON.stringify(a)) {
         dirty.current.add(a.id);
         scheduleSave(a.id);
       }
     }
-  }, [state.apgs, phase, scheduleSave, toGate]);
+  }, [state.apgs, phase, scheduleSave, pushDelete]);
 
   // --- Push theme (debounced) ----------------------------------------------
   useEffect(() => {
@@ -400,6 +579,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (JSON.stringify(latestTheme.current) === json) themeDirty.current = false;
           setOnline(true);
           setSyncError(null);
+          persistCache();
         },
         (e) => {
           if (e instanceof AuthError) toGate();
@@ -410,73 +590,149 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       );
     }, SAVE_DEBOUNCE_MS);
-  }, [state.theme, phase, toGate]);
+  }, [state.theme, phase, toGate, persistCache]);
 
   // --- Poll the server and merge peer changes ------------------------------
-  const mergeRemote = useCallback((remote: RemoteState) => {
-    const local = latestApgs.current;
-    const localById = new Map(local.map((a) => [a.id, a]));
-    const remoteById = new Map(remote.apgs.map((a) => [a.id, loadedApg(a)]));
-    const resultById = new Map<string, APG>();
+  // `remote` is either a full snapshot or an incremental one (`ids` present:
+  // `apgs` then holds only what changed; everything else is unchanged).
+  const mergeRemote = useCallback(
+    (remote: RemoteState) => {
+      const local = latestApgs.current;
+      const localById = new Map(local.map((a) => [a.id, a]));
+      const changed = new Map(remote.apgs.map((a) => [a.id, a]));
+      const remoteIds = remote.ids ?? remote.apgs.map((a) => a.id);
+      const remoteSet = new Set(remoteIds);
+      const resultById = new Map<string, APG>();
+      let touched = false; // anything to write to the local cache?
 
-    // Server is the source of truth, EXCEPT for APGs with unsaved local edits.
-    for (const [id, rem] of remoteById) {
-      if (dirty.current.has(id)) {
-        resultById.set(id, localById.get(id) ?? rem);
+      // Server is the source of truth, EXCEPT for APGs with unsaved local edits.
+      for (const id of remoteIds) {
+        if (pendingDeletes.current.has(id)) continue; // our delete is in flight
+        const loc = localById.get(id);
+        const raw = changed.get(id);
+        if (dirty.current.has(id)) {
+          if (loc) resultById.set(id, loc);
+          if (raw && !staleIds.current.has(id)) {
+            staleIds.current.add(id);
+            touched = true;
+          }
+          continue;
+        }
+        if (!raw) {
+          if (loc) resultById.set(id, loc); // unchanged on the server
+          else needFull.current = true; // unknown id we don't hold → resync
+          continue;
+        }
+        // Older than the copy we already hold (a poll that raced our own save).
+        const remStamp = remote.stamps?.[id];
+        const ourStamp = stamps.current.get(id);
+        if (loc && remStamp !== undefined && ourStamp !== undefined && remStamp < ourStamp) {
+          resultById.set(id, loc);
+          continue;
+        }
+        const rem = loadedApg(raw);
+        const remJson = JSON.stringify(rem);
+        if (lastSaved.current.get(id) !== remJson || stamps.current.get(id) !== remStamp) {
+          lastSaved.current.set(id, remJson); // adopted → not dirty
+          if (remStamp !== undefined) stamps.current.set(id, remStamp);
+          else stamps.current.delete(id);
+          cacheChanged.current.add(id);
+          touched = true;
+        }
+        staleIds.current.delete(id);
+        // Keep the local object when identical, so nothing re-renders/re-diffs.
+        if (loc && lastSavedMatches(loc, remJson)) resultById.set(id, loc);
+        else resultById.set(id, rem);
+      }
+      // Local APGs the server doesn't have.
+      for (const [id, loc] of localById) {
+        if (remoteSet.has(id)) continue;
+        if (lastSaved.current.has(id)) {
+          // Existed before, gone from server ⇒ deleted by the peer → drop it.
+          lastSaved.current.delete(id);
+          stamps.current.delete(id);
+          dirty.current.delete(id);
+          cacheRemoved.current.add(id);
+          touched = true;
+        } else {
+          // Brand-new local APG not yet saved → keep it.
+          resultById.set(id, loc);
+        }
+      }
+
+      // Preserve local order; append genuinely new ids at the end.
+      const orderedIds: string[] = [];
+      for (const a of local) if (resultById.has(a.id)) orderedIds.push(a.id);
+      const seen = new Set(orderedIds);
+      for (const id of resultById.keys()) if (!seen.has(id)) orderedIds.push(id);
+      const apgs = orderedIds.map((id) => resultById.get(id)!);
+
+      if (apgs.length !== local.length || apgs.some((a, i) => a !== local[i])) {
+        dispatch({ type: "SET_APGS", apgs });
+      }
+
+      // Theme (don't clobber an in-progress local theme edit).
+      if (remote.theme && !themeDirty.current) {
+        const t = { ...DEFAULT_THEME, ...remote.theme };
+        const tj = JSON.stringify(t);
+        if (tj !== JSON.stringify(latestTheme.current)) {
+          lastTheme.current = tj;
+          dispatch({ type: "SET_THEME", patch: t });
+        }
+      }
+      if (typeof remote.serverTime === "number") cursor.current = remote.serverTime;
+      // Only touch IndexedDB when something actually changed (an older cursor
+      // in the cache just means a slightly larger delta on the next visit).
+      if (touched) persistCache();
+    },
+    [persistCache]
+  );
+
+  const poll = useCallback(async () => {
+    if (polling.current) return; // never stack requests on a slow connection
+    polling.current = true;
+    try {
+      for (const id of pendingDeletes.current) pushDelete(id);
+      // Retry saves that failed (e.g. while offline): a dirty APG with no save
+      // scheduled or in flight.
+      for (const id of dirty.current) {
+        if (!saveTimers.current.has(id) && !saving.current.has(id)) scheduleSave(id);
+      }
+      const full = needFull.current || cursor.current === null;
+      let remote: RemoteState;
+      if (full) {
+        remote = await fetchState();
+        needFull.current = false;
       } else {
-        resultById.set(id, rem);
-        lastSaved.current.set(id, JSON.stringify(rem)); // adopted → not dirty
+        const since = cursor.current! - SYNC_MARGIN_MS;
+        remote = await fetchChanges(since, knownSince(since, stamps.current));
       }
+      setOnline(true);
+      setSyncError(null);
+      mergeRemote(remote);
+    } catch (e) {
+      if (e instanceof AuthError) toGate();
+      else setOnline(false);
+    } finally {
+      polling.current = false;
     }
-    // Local APGs the server doesn't have.
-    for (const [id, loc] of localById) {
-      if (remoteById.has(id)) continue;
-      if (lastSaved.current.has(id)) {
-        // Existed before, gone from server ⇒ deleted by the peer → drop it.
-        lastSaved.current.delete(id);
-        dirty.current.delete(id);
-      } else {
-        // Brand-new local APG not yet saved → keep it.
-        resultById.set(id, loc);
-      }
-    }
-
-    // Preserve local order; append genuinely new ids at the end.
-    const orderedIds: string[] = [];
-    for (const a of local) if (resultById.has(a.id)) orderedIds.push(a.id);
-    for (const id of resultById.keys()) if (!orderedIds.includes(id)) orderedIds.push(id);
-    const apgs = orderedIds.map((id) => resultById.get(id)!);
-
-    if (JSON.stringify(apgs) !== JSON.stringify(local)) {
-      dispatch({ type: "SET_APGS", apgs });
-    }
-
-    // Theme (don't clobber an in-progress local theme edit).
-    if (remote.theme && !themeDirty.current) {
-      const t = { ...DEFAULT_THEME, ...remote.theme };
-      const tj = JSON.stringify(t);
-      if (tj !== JSON.stringify(latestTheme.current)) {
-        lastTheme.current = tj;
-        dispatch({ type: "SET_THEME", patch: t });
-      }
-    }
-  }, []);
+  }, [mergeRemote, pushDelete, scheduleSave, toGate]);
 
   useEffect(() => {
     if (phase !== "ready") return;
-    const iv = window.setInterval(async () => {
-      try {
-        const remote = await fetchState();
-        setOnline(true);
-        setSyncError(null);
-        mergeRemote(remote);
-      } catch (e) {
-        if (e instanceof AuthError) toGate();
-        else setOnline(false);
-      }
+    // No polling while the tab is in the background; catch up when it returns.
+    const iv = window.setInterval(() => {
+      if (!document.hidden) poll();
     }, POLL_MS);
-    return () => window.clearInterval(iv);
-  }, [phase, mergeRemote, toGate]);
+    const onVis = () => {
+      if (!document.hidden) poll();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(iv);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [phase, poll]);
 
   const selected = state.apgs.find((a) => a.id === state.selectedId) ?? null;
 

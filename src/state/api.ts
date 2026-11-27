@@ -60,8 +60,15 @@ async function api(path: string, init?: RequestInit): Promise<Response> {
 }
 
 export interface RemoteState {
+  /** Full snapshot: every APG. Incremental (`ids` present): only changed APGs. */
   apgs: APG[];
   theme: Partial<ThemeSettings> | null;
+  /** Server `updatedAt` of each APG in `apgs`. */
+  stamps?: Record<string, number>;
+  /** Server clock at query time — the cursor for the next incremental fetch. */
+  serverTime?: number;
+  /** Present on incremental responses: the id of every APG on the server. */
+  ids?: string[];
 }
 
 /** Load the whole shared acervo. */
@@ -70,18 +77,36 @@ export async function fetchState(): Promise<RemoteState> {
   return res.json();
 }
 
-/** Validate a candidate password; on success it becomes the active password. */
+/** Load only what changed on the server since `since` (server ms), skipping the
+ *  APGs listed in `known` (id → stamp the client already holds). */
+export async function fetchChanges(
+  since: number,
+  known: Map<string, number> = new Map()
+): Promise<RemoteState> {
+  const k = Array.from(known, ([id, st]) => `${encodeURIComponent(id)}.${st}`).join(",");
+  const res = await api(`state?since=${since}${k ? `&known=${encodeURIComponent(k)}` : ""}`);
+  return res.json();
+}
+
+/** Validate a candidate password; on success it becomes the active password.
+ *  Uses the auth-only mode, so logging in doesn't download the acervo twice. */
 export async function login(pw: string): Promise<boolean> {
-  const res = await fetch("/api/state", { headers: { "x-app-password": pw } });
+  const res = await fetch("/api/state?check=1", { headers: { "x-app-password": pw } });
   if (res.status === 401) return false;
   if (!res.ok) throw new Error(`Erro ${res.status}`);
   setPassword(pw);
   return true;
 }
 
-/** Upsert a single APG. */
-export async function saveApg(apg: APG): Promise<void> {
-  await api("apgs", { method: "PUT", body: JSON.stringify(apg) });
+/** Upsert a single APG. Resolves with the server's `updatedAt` stamp. */
+export async function saveApg(apg: APG): Promise<number | undefined> {
+  const res = await api("apgs", { method: "PUT", body: JSON.stringify(apg) });
+  try {
+    const j = await res.json();
+    return typeof j?.updatedAt === "number" ? j.updatedAt : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Upsert many APGs at once (used by import). */

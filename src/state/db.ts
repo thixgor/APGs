@@ -54,3 +54,34 @@ export async function idbDelete(key: string): Promise<void> {
     tx.onerror = () => reject(tx.error);
   });
 }
+
+/** Read several keys in ONE transaction (missing keys come back undefined). */
+export async function idbGetMany<T = unknown>(keys: string[]): Promise<(T | undefined)[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readonly");
+    const store = tx.objectStore(STORE);
+    const out: (T | undefined)[] = new Array(keys.length);
+    keys.forEach((k, i) => {
+      const req = store.get(k);
+      req.onsuccess = () => (out[i] = req.result as T | undefined);
+    });
+    tx.oncomplete = () => resolve(out);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/** Apply puts + deletes atomically in ONE transaction. */
+export async function idbBatch(puts: [string, unknown][], deletes: string[] = []): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    const store = tx.objectStore(STORE);
+    for (const [k, v] of puts) store.put(v, k);
+    for (const k of deletes) store.delete(k);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}

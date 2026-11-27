@@ -17,7 +17,7 @@ import { letterFor } from "../parser/exerciseParser";
 import { inlineToHtml, escapeHtml } from "./inlineHtml";
 import { LOGO_DATAURL } from "../pdf/assets/logo";
 import { QR_CODES } from "../pdf/assets/qr";
-import { AD_PRODUCTS, type AdProduct } from "../pdf/generatePdf";
+import { AD_PRODUCTS, type AdProduct } from "../pdf/ads";
 import { optimizeApgs, ExportMode } from "../utils/optimize";
 import { createZip } from "../utils/zip";
 

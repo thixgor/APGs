@@ -10,7 +10,7 @@ import { ContentField } from "./ContentField";
 import { parseObjectives } from "../parser/objectivesParser";
 import { parseContent } from "../parser/contentParser";
 import { exportSingleApg } from "../utils/backup";
-import { downloadHtmlApg } from "../html/generateHtml";
+import { loadHtml } from "../utils/lazyExport";
 import { ExportMode } from "../utils/optimize";
 import { useToast } from "./Toast";
 
@@ -54,7 +54,7 @@ export function Editor() {
       /* ignore */
     }
     try {
-      await downloadHtmlApg(a, state.theme, mode);
+      await (await loadHtml()).downloadHtmlApg(a, state.theme, mode);
       notify("Material interativo (HTML) gerado.");
     } catch (e) {
       notify((e as Error).message, "error");

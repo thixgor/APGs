@@ -14,7 +14,7 @@ import { parseContent } from "../parser/contentParser";
 import { inlineToHtml, escapeHtml } from "./inlineHtml";
 import { buildStyles, RUNTIME_JS } from "./htmlTemplate";
 import { LOGO_DATAURL } from "../pdf/assets/logo";
-import { AD_PRODUCTS, type AdProduct } from "../pdf/generatePdf";
+import { AD_PRODUCTS, type AdProduct } from "../pdf/ads";
 import { QR_CODES } from "../pdf/assets/qr";
 import { optimizeApgs, ExportMode } from "../utils/optimize";
 
